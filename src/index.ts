@@ -447,6 +447,29 @@ async function repostQueueEmbed(guildId: string): Promise<void> {
 
 music.onChange = (guildId) => scheduleQueueRefresh(guildId);
 
+// A song that no node could play used to fail silently (the panel just went back to idle).
+// Say so in the music room, mentioning whoever asked for it, and clean the notice up after a while.
+music.onTrackFailed = (guildId, track, tried) => {
+  void (async () => {
+    const ch = await getQueueChannel(guildId);
+    if (!ch) return;
+    const title = escapeMdText(clipText(track.title, 60));
+    const asker = track.requestedBy;
+    const sent = await ch
+      .send({
+        content:
+          `${asker ? `<@${asker}> ` : ""}⚠️ เล่น "${title}" ไม่ได้ครับ — ลองแล้ว ${tried} เซิร์ฟเวอร์ ` +
+          `แต่ YouTube ไม่ยอมให้ดึงเสียงตอนนี้ ลองส่งใหม่อีกครั้งสักพัก หรือเลือกเพลงอื่นนะครับ`,
+        allowedMentions: { users: asker ? [asker] : [] },
+      })
+      .catch((e: any) => {
+        console.warn("[earth] track-failed notice failed:", e?.message ?? e);
+        return null;
+      });
+    if (sent) setTimeout(() => void sent.delete().catch(() => {}), 20_000);
+  })();
+};
+
 // ─── Player buttons ──────────────────────────────────────────────────────────
 // The buttons under the player panel (see music/controls.ts). Like typed requests in the
 // music room, they only work for people sitting in Earth's voice channel (owners always).

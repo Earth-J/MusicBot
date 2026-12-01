@@ -28,6 +28,7 @@ import { TrackQueue, type LoopMode } from "./queue.ts";
 export type { LoopMode } from "./queue.ts";
 import { filterPlayable, parseMusicQuery, pickCandidate, type MusicQuery } from "./query.ts";
 import { queryKey, type MusicHistory } from "./history.ts";
+import { FailoverTracker, failoverStartMs, steadiestFirst } from "./failover.ts";
 
 const HOST = process.env.LAVALINK_HOST || "localhost:2333";
 const PASSWORD = process.env.LAVALINK_PASSWORD || "youshallnotpass";
@@ -37,6 +38,8 @@ const REVIVE_MS = process.env.LAVALINK_REVIVE_MS !== undefined && process.env.LA
   : 30_000;
 let REVIVE_DISABLED = false;
 const SEARCH_PREFIX = process.env.LAVALINK_SEARCH_PREFIX || "ytsearch:";
+/** A node that keeps dropping prints at most one "closed" line per this long (the rest are only counted). */
+const CLOSE_LOG_MS = 10 * 60_000;
 const MAX_MS = (Number(process.env.MUSIC_MAX_MINUTES) || 20) * 60_000;
 const MAX_QUEUE = Number(process.env.MUSIC_MAX_QUEUE) || 50;
 const envVolume = Number(process.env.MUSIC_VOLUME);
@@ -146,6 +149,14 @@ export class LavalinkMusic {
   private reviveFails = new Map<string, number>();
   /** Nodes that answered close 4000 / HTTP 429: the server is rate-limiting this bot, so wait much longer. */
   private rateLimited = new Set<string>();
+  /** Nodes that already failed the song now playing, per server (see failover.ts). */
+  private failover = new FailoverTracker();
+  /** Servers where a song is being handed to another node right now (see recoverFailedTrack). */
+  private recovering = new Set<string>();
+  /** Epoch ms of each node's last socket close — a node that keeps dropping is the last choice for a failover. */
+  private lastClose = new Map<string, number>();
+  /** Per node: when its last "closed" line was printed and how many were left out since (log-noise guard). */
+  private closeLog = new Map<string, { at: number; skipped: number }>();
   private now = new Map<string, Track>();
   /** Epoch ms when the current song started. Used only to draw a progress bar. */
   private startedAt = new Map<string, number>();
@@ -156,6 +167,11 @@ export class LavalinkMusic {
   private hooked = new WeakSet<Player>();
   /** Called whenever the current song or the queue changes (used to refresh the queue embed). */
   onChange: ((guildId: string) => void) | null = null;
+  /**
+   * A song could not be played on ANY node (the queue moves on by itself). `tried` = how many nodes
+   * were attempted. The UI uses it to tell whoever asked — before, this failed silently.
+   */
+  onTrackFailed: ((guildId: string, track: Track, tried: number) => void) | null = null;
   /** Songs waiting after the current one (1 = next up). */
   private queues = new Map<string, TrackQueue<Track>>();
   /** Epoch ms when playback was paused (present = paused). */
@@ -206,14 +222,27 @@ export class LavalinkMusic {
     this.shoukaku.on("ready", (name) => {
       this.reviveFails.delete(name);
       this.rateLimited.delete(name);
-      console.log(`[lavalink] node ${name} ready`);
+      // A node that keeps dropping and reconnecting would print a "ready" line every time (see "close").
+      const quiet = this.closeLog.get(name);
+      if (!quiet || Date.now() - quiet.at >= CLOSE_LOG_MS) console.log(`[lavalink] node ${name} ready`);
     });
     this.shoukaku.on("close", (name, code, reason) => {
       // 4000 = "Too many websocket connections attempt for this bot" (free public Lavalink).
       if (code === 4000) this.rateLimited.add(name);
+      const now = Date.now();
+      this.lastClose.set(name, now);
+      // A flaky public node (close 1006 every ~2 min) printed 360+ lines in 6 hours and buried the
+      // real errors: print one line per node per CLOSE_LOG_MS and only count the rest.
+      const prev = this.closeLog.get(name);
+      if (prev && now - prev.at < CLOSE_LOG_MS) {
+        prev.skipped++;
+        return;
+      }
+      this.closeLog.set(name, { at: now, skipped: 0 });
       // Print the long provider message once per failure streak, not on every retry.
       const first = !this.reviveFails.has(name) && !this.reviving.has(name);
-      console.warn(`[lavalink] node ${name} closed (${code}) ${first ? (reason ?? "") : ""}`.trimEnd());
+      const more = prev?.skipped ? ` (+${prev.skipped} more closes since the last line)` : "";
+      console.warn(`[lavalink] node ${name} closed (${code}) ${first ? (reason ?? "") : ""}${more}`.trimEnd());
     });
     this.shoukaku.on("disconnect", (name, moved) => {
       console.warn(`[lavalink] node ${name} disconnected (${moved} player(s) moved to another node)`);
@@ -626,6 +655,7 @@ export class LavalinkMusic {
     track: Track,
     opts: { pushHistory?: boolean } = {},
   ): Promise<void> {
+    this.failover.reset(guildId); // a new song: every node gets a fresh chance at it
     await player.setGlobalVolume(this.getVolume(guildId));
     // paused:false — Lavalink keeps the player's paused flag across songs, so a song started
     // while paused (skip / ⏮ / next in queue) would otherwise stay silent.
@@ -637,7 +667,7 @@ export class LavalinkMusic {
     // here, so a loop-queue lap (which re-queues the same object) counts as a new play.
     if (track.historyCounted) track.historyCounted = false;
     else if (fresh) this.songHistory?.recordPlay(guildId, track);
-    console.log(`[music] ▶ ${track.title} (${track.uri ?? "?"})`);
+    console.log(`[music] ▶ ${track.title} (${track.uri ?? "?"}) on ${player.node.name}`);
     this.changed(guildId);
   }
 
@@ -821,6 +851,7 @@ export class LavalinkMusic {
   /** Stop and leave the voice channel. */
   async leave(guildId: string): Promise<void> {
     this.bump(guildId);
+    this.failover.reset(guildId);
     this.clearNowPlaying(guildId);
     this.queues.get(guildId)?.clear();
     this.history.delete(guildId);
@@ -833,6 +864,53 @@ export class LavalinkMusic {
       await this.shoukaku.leaveVoiceChannel(guildId);
     } catch (e: any) {
       console.warn("[lavalink] leave failed:", e?.message ?? e);
+    }
+  }
+
+  /**
+   * `track` failed to load on the node `player` is on. The node, not the song, is usually at fault
+   * (YouTube blocks its IP, its remote cipher service is down …), so before giving up the player is
+   * moved to the steadiest connected node that has not failed this song yet and plays it again there,
+   * from about where it broke. Resolves true when the song was handed to another node (or is no longer
+   * wanted), false when no node is left to try or the move itself failed — the caller then gives up.
+   * One move per call: if the next node fails to load it too, its own 'end' event calls this again.
+   */
+  private async recoverFailedTrack(guildId: string, player: Player, track: Track, ev: any): Promise<boolean> {
+    try {
+      const from = player.node.name;
+      this.failover.markTried(guildId, from);
+      const candidates = steadiestFirst(
+        this.connectedNodes().map((n) => n.name),
+        this.lastClose,
+        Date.now(),
+      );
+      const to = this.failover.next(guildId, candidates);
+      if (!to) {
+        console.warn(`[music] "${track.title}" failed on ${from} and there is no other node left to try`);
+        return false;
+      }
+      // Counted as tried BEFORE the move, so a node that refuses it is never offered twice.
+      this.failover.markTried(guildId, to);
+      if (this.now.get(guildId) !== track) return true; // skipped / stopped meanwhile — nothing to recover
+      console.warn(`[music] ⚠ "${track.title}" failed on ${from} — retrying on ${to}`);
+      // Shoukaku's move() re-sends player.track at player.position to the new node. After a failed load
+      // player.position is still the PREVIOUS song's last position, so both are set explicitly here.
+      const startMs = track.isStream ? 0 : failoverStartMs(ev?.track?.info?.position);
+      player.track = track.encoded;
+      player.position = startMs;
+      this.recovering.add(guildId);
+      const moved = await player.move(to);
+      if (!moved) return false;
+      this.startedAt.set(guildId, Date.now() - startMs); // keep the progress bar honest
+      this.changed(guildId);
+      console.log(`[music] ↻ "${track.title}" is playing on ${to} now`);
+      return true;
+    } catch (e: any) {
+      console.warn(`[music] failover for "${track.title}" failed:`, e?.message ?? e);
+      return false;
+    } finally {
+      // The old node may still report its copy of the song as stopped/cleaned up a moment later.
+      setTimeout(() => this.recovering.delete(guildId), 2_000).unref?.();
     }
   }
 
@@ -856,6 +934,19 @@ export class LavalinkMusic {
         console.warn("[music] advance failed:", e?.message ?? e);
         return false;
       });
+    // The song failed on every node: tell whoever asked for it (it used to fail silently), then move on.
+    const giveUp = (track: Track): void => {
+      const tried = this.failover.count(guildId);
+      console.warn(`[music] ✖ gave up on "${track.title}" after ${tried} node(s)`);
+      try {
+        this.onTrackFailed?.(guildId, track, tried);
+      } catch (e) {
+        console.warn("[music] onTrackFailed handler threw:", e);
+      }
+      this.clearNowPlaying(guildId);
+      this.changed(guildId);
+      void advanceLogged();
+    };
 
     player.on("end", (ev: any) => {
       const reason = String(ev?.reason ?? "").toLowerCase();
@@ -863,8 +954,18 @@ export class LavalinkMusic {
       console.log(`[music] end event: reason=${reason} stale=${stale} queue=${this.getQueue(guildId).length}`);
       // 'replaced' = a newer song took over — don't clear its "now playing".
       if (reason === "replaced" || stale) return;
-      // Loop: only when the song really finished (not on loadFailed, or a broken song would repeat forever).
+      // The old node closing the copy of a song it just handed over (see recoverFailedTrack) is not "the song stopped".
+      if ((reason === "stopped" || reason === "cleanup") && this.recovering.has(guildId)) return;
       const cur = this.now.get(guildId);
+      // loadFailed = the song was found but this node could not stream it. Try the other nodes
+      // before giving up on it; only when none is left does the queue move on.
+      if (reason === "loadfailed" && cur) {
+        void this.recoverFailedTrack(guildId, player, cur, ev).then((recovered) => {
+          if (!recovered && this.now.get(guildId) === cur) giveUp(cur);
+        });
+        return;
+      }
+      // Loop: only when the song really finished (not on loadFailed, or a broken song would repeat forever).
       if (reason === "finished" && cur) {
         const mode = this.getLoop(guildId);
         if (mode === "track") {
@@ -882,9 +983,12 @@ export class LavalinkMusic {
       if (reason === "finished" || reason === "loadfailed") void advanceLogged();
     });
     player.on("exception", (ev: any) => {
-      console.warn("[lavalink] track exception:", ev?.exception?.message ?? ev);
-      this.clearNowPlaying(guildId); // the following 'end' (loadFailed) moves on
-      this.changed(guildId);
+      const ex = ev?.exception;
+      console.warn(
+        `[lavalink] track exception on ${player.node.name}${ex?.severity ? ` (${ex.severity})` : ""}:`,
+        ex?.message ?? ev,
+      );
+      // "Now playing" stays: the 'end' (loadFailed) that follows decides — retry on another node, or give up.
     });
     player.on("stuck", (ev: any) => {
       if (isStale(ev)) return;
